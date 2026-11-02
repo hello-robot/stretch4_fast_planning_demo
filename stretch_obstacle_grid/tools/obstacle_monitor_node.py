@@ -12,6 +12,10 @@ Outputs:
   check_motion (stretch_motion_planning_interfaces/CheckMotion)
   get_grid (stretch_motion_planning_interfaces/GetGrid): a snapshot of the grid to plan
       against off the robot (grid_planning.py), cropped to planning_reach (1.15 m), about 35 KB
+  get_points (stretch_motion_planning_interfaces/GetPoints): the LiDAR points in a box (the
+      recent sweeps, in base_footprint now, without the robot's own returns) and how much of
+      the box the robot hides from each LiDAR (recent_points.py); for measuring an object
+      off the robot
   obstacle_grid/timing (diagnostic_msgs/DiagnosticArray, every report_period s): how long each
       step takes, from the end of a LiDAR sweep to the grid being ready, and per check
   obstacle_grid/{occupied,static,shadow,contaminated} with publish_labels, as grid_viz_node.py
@@ -50,6 +54,9 @@ Parameters:
       the sim traces 250, so use 250 there (empty columns read as unseen space).
   calibration_file (""): a stretch_calibration_values.yaml with LiDAR joint origins to use
       instead of TF's mounts, for bags recorded before the robot was calibrated.
+  points_keep (1.0): s of sweeps kept for get_points. points_duration (0.3): s of them a
+      get_points request gets by default (3 sweeps per LiDAR). points_self_padding (0.03): m;
+      get_points drops returns this close to the robot's shapes.
 """
 
 import collections
@@ -82,8 +89,9 @@ import stretch_obstacle_grid as og
 from grid_setup import (GRID_FRAME, LIDARS, RobotShapes, cloud_fields, joint_vector, load_calibration,
                         load_ring_elevations, make_grid, odom_pose, step_braking, transform_matrix)
 from grid_viz_node import PUBLISHED_LABELS, xyz_cloud
+from recent_points import RecentSweeps, box_samples, occluded_fraction
 from stretch_motion_planning.collision_model import JOINT_NAMES
-from stretch_motion_planning_interfaces.srv import CheckMotion, GetGrid
+from stretch_motion_planning_interfaces.srv import CheckMotion, GetGrid, GetPoints
 
 FRAME_DURATION = 0.1  # s per LiDAR sweep
 # Only the newest frame: an old one is worth less than the time it takes.
@@ -144,6 +152,9 @@ class ObstacleMonitor(Node):
         self.ring_elevations = load_ring_elevations(ring_file) if ring_file else None
         self.azimuth_bins = self.declare_parameter("azimuth_bins", 720).value
         self.calibration = load_calibration(calibration_file) if calibration_file else {}
+        self.points_duration = self.declare_parameter("points_duration", 0.3).value
+        self.points_self_padding = self.declare_parameter("points_self_padding", 0.03).value
+        points_keep = self.declare_parameter("points_keep", 1.0).value
         limits = og.MotionLimits()
         limits.latency = self.declare_parameter("latency", 0.15).value
         limits.obstacle_speed = self.declare_parameter("obstacle_speed", 1.5).value
@@ -156,6 +167,8 @@ class ObstacleMonitor(Node):
         self.robot = RobotShapes()
         self.planned_robot = RobotShapes()
         self.viz_robot = RobotShapes()  # for drawing plans, on the viz thread
+        self.points_robot = RobotShapes()  # for get_points, on its own thread
+        self.points_static = self.points_robot.static_model()
         resolution = self.robot.config["planner"]["check_resolution"]
         self.resolution = np.array([resolution[name] for name in JOINT_NAMES])
         self.names = self.robot.shape_names()
@@ -163,6 +176,8 @@ class ObstacleMonitor(Node):
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.topics = list(LIDARS)
+        self.sweeps = RecentSweeps(self.topics, points_keep)
+        self.mounts = {}  # LiDAR topic -> base_footprint from its frame, once the grid is up
         self.first_clouds = {}
         self.grid = None
         self.centers = None
@@ -185,6 +200,7 @@ class ObstacleMonitor(Node):
         self.create_service(CheckMotion, "check_motion", self.check_motion,
                             callback_group=MutuallyExclusiveCallbackGroup())
         self.create_service(GetGrid, "get_grid", self.get_grid, callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_service(GetPoints, "get_points", self.get_points, callback_group=MutuallyExclusiveCallbackGroup())
         self.timing_pub = self.create_publisher(DiagnosticArray, "obstacle_grid/timing", 1)
         self.label_pubs = {name: self.create_publisher(PointCloud2, f"obstacle_grid/{name}", 1)
                            for name in DEBUG_LABELS} if self.publish_labels else {}
@@ -242,6 +258,7 @@ class ObstacleMonitor(Node):
         unpacked = time.perf_counter()
         moving, _, _ = self.robot.moving_model(self.joint_state)
         posed = time.perf_counter()
+        self.sweeps.add(topic, stamp, xyz, self.world_from_base.copy(), moving)
         sweep_end = stamp + FRAME_DURATION
         self.pending[topic] = sweep_end
         relabel = (self.update_every_frame or len(self.pending) == len(self.topics) or
@@ -279,6 +296,7 @@ class ObstacleMonitor(Node):
         except tf2_ros.TransformException as e:
             self.get_logger().warn(f"No LiDAR mount in TF yet: {e}", throttle_duration_sec=2.0)
             return
+        self.mounts = {t: np.asarray(m, np.float64) for t, m in zip(self.topics, mounts)}
         grid, _ = make_grid(mounts, [self.first_clouds[t] for t in self.topics], level=False,
                             contamination_reach=self.reach, log=self.get_logger().info,
                             overrides={"static_after": self.static_after, "threads": self.threads,
@@ -417,6 +435,41 @@ class ObstacleMonitor(Node):
         response.layers = grid_planning.encode_snapshot(labels, voxels)
         response.message = f"{voxels} voxels, {len(response.layers)} bytes"
         self.stats.add(get_grid=time.perf_counter() - start)
+        return response
+
+    def get_points(self, request, response):
+        """The LiDAR points in a box, for measuring a thing off the robot (recent_points.py)."""
+        if self.grid is None or self.joint_state is None or not self.mounts:
+            response.success, response.message = False, "the grid isn't ready yet"
+            return response
+        start = time.perf_counter()
+        low = np.array([request.min.x, request.min.y, request.min.z])
+        high = np.array([request.max.x, request.max.y, request.max.z])
+        if np.any(high <= low):
+            response.success, response.message = False, "the box is empty (max must be above min on every axis)"
+            return response
+        padding = self.points_self_padding
+
+        def is_robot(points, moving):
+            return np.fromiter((self.points_static.contains(p, padding) or moving.contains(p, padding)
+                                for p in points.astype(np.float32)), bool, count=len(points))
+        duration = request.duration if request.duration > 0.0 else self.points_duration
+        xyz, lidar, age = self.sweeps.points(low, high, duration, self.mounts, self.world_from_base,
+                                             None if request.keep_robot else is_robot, request.max_points)
+        moving_now, _, _ = self.points_robot.moving_model(self.joint_state)
+        samples = box_samples(low, high)
+        response.occluded = [float(occluded_fraction(self.mounts[t][:3, 3], samples, [self.points_static, moving_now]))
+                             for t in self.topics]
+        newest = self.sweeps.newest()
+        response.success = True
+        response.stamp = Time(seconds=newest).to_msg()
+        response.xyz = xyz.ravel().tolist()
+        response.lidar = lidar.tolist()
+        response.age = age.tolist()
+        response.lidar_frames = [LIDARS[t] for t in self.topics]
+        response.message = (f"{len(xyz)} points from {duration:.2f} s of sweeps; occluded "
+                            + ", ".join(f"{LIDARS[t]} {o:.0%}" for t, o in zip(self.topics, response.occluded)))
+        self.stats.add(get_points=time.perf_counter() - start)
         return response
 
     # --- check markers -----------------------------------------------------------------------

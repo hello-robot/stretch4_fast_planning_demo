@@ -1,0 +1,29 @@
+# The LiDAR points in a box around something, for measuring it off the robot (the raw clouds
+# don't stream over the wifi). obstacle_monitor_node.py, get_points: the recent sweeps of both
+# LiDARs, moved into base_footprint as it is at the newest sweep (odometry), without the
+# returns from the robot itself.
+
+# The box, axis-aligned in base_footprint (m).
+geometry_msgs/Point min
+geometry_msgs/Point max
+# s of recent sweeps to include (each LiDAR sweeps at 10 Hz); 0 means the monitor's default.
+float32 duration
+# At most this many points (an even subsample); 0 means no limit.
+uint32 max_points
+# Keep the robot's own returns (normally dropped: within the shapes plus self_point_padding).
+bool keep_robot
+---
+bool success
+string message
+# The newest sweep's start (the monitor's clock): base_footprint then is the points' frame.
+builtin_interfaces/Time stamp
+# x, y, z of each point, one after the other (m, base_footprint).
+float32[] xyz
+# Which LiDAR each point came from (an index into lidar_frames), and how old its sweep was (s).
+uint8[] lidar
+float32[] age
+string[] lidar_frames
+# Per LiDAR: the fraction of the box (its center, corners and face centers) the robot itself
+# hides from that LiDAR (the line from the LiDAR passes through the robot's shapes), now.
+# 0 = it sees all of it.
+float32[] occluded
