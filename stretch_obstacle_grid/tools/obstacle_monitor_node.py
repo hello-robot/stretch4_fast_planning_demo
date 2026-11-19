@@ -5,8 +5,9 @@ CheckMotion requests from the trajectory server.
     ros2 run stretch_obstacle_grid obstacle_monitor_node.py [--ros-args -p publish_labels:=true]
 
 Inputs: /lidar_points_left and /lidar_points_right (Hesai PointCloud2), /joint_states,
-/wheel_odom (for telling static obstacles from moving ones while the base turns), and TF for
-the LiDAR mounts.
+/wheel_odom (for telling static obstacles from moving ones while the base turns), TF for
+the LiDAR mounts, and /held_object (latched Marker: a box around what the gripper holds, part
+of the robot for the grid, get_points and check_motion; grid_setup.HELD_TOPIC).
 
 Outputs:
   check_motion (stretch_motion_planning_interfaces/CheckMotion)
@@ -81,12 +82,12 @@ from rclpy.time import Time
 from sensor_msgs.msg import JointState, PointCloud2
 from std_msgs.msg import Header
 from trajectory_msgs.msg import JointTrajectory
-from visualization_msgs.msg import MarkerArray
+from visualization_msgs.msg import Marker, MarkerArray
 
 import check_viz
 import grid_planning
 import stretch_obstacle_grid as og
-from grid_setup import (GRID_FRAME, LIDARS, RobotShapes, cloud_fields, joint_vector, load_calibration,
+from grid_setup import (GRID_FRAME, HELD_TOPIC, LIDARS, RobotShapes, cloud_fields, joint_vector, load_calibration,
                         load_ring_elevations, make_grid, odom_pose, step_braking, transform_matrix)
 from grid_viz_node import PUBLISHED_LABELS, xyz_cloud
 from recent_points import RecentSweeps, box_samples, occluded_fraction
@@ -192,6 +193,8 @@ class ObstacleMonitor(Node):
 
         sensors = ReentrantCallbackGroup()
         self.create_subscription(JointState, "joint_states", self.on_joint_state, 10, callback_group=sensors)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(Marker, HELD_TOPIC, self.on_held, latched, callback_group=sensors)
         self.create_subscription(Odometry, "wheel_odom", self.on_odom, 10, callback_group=sensors)
         clouds = MutuallyExclusiveCallbackGroup()
         for topic in self.topics:
@@ -228,6 +231,15 @@ class ObstacleMonitor(Node):
     def on_joint_state(self, msg):
         if "lift_joint" in msg.name:
             self.joint_state = msg
+
+    def on_held(self, msg):
+        """Something held in the gripper (or not): part of the robot for the grid and checks."""
+        for robot in (self.robot, self.planned_robot, self.viz_robot, self.points_robot):
+            robot.set_held(msg)
+        held = self.robot.held
+        self.get_logger().info("held object: " + ("none" if held is None else
+                               f"{np.round(2 * held[1], 3).tolist()} m box at {np.round(held[0], 3).tolist()} "
+                               f"in {msg.header.frame_id}"))
 
     def on_odom(self, msg):
         self.world_from_base = odom_pose(msg).astype(np.float32)

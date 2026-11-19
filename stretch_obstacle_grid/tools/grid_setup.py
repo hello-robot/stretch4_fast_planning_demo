@@ -50,6 +50,18 @@ FINGER_LINKS = ("gripper_finger_left_link", "gripper_fingertip_left_link",
 FINGER_JOINTS = ("gripper_finger_left_joint", "gripper_finger_right_joint")
 # Returns this close to the robot's shapes are the robot (m).
 SELF_POINT_PADDING = 0.04
+# Something held in the gripper (2026-11-19: a held container and the fingers bowing around it
+# showed up as obstacles at the gripper, so the planner found no direct path): a latched
+# visualization_msgs/Marker, a CUBE with action ADD while held, DELETE when not. Its frame_id is
+# grasp_center_link (x: the way the gripper points, y: the way the fingers close) for a rigid
+# thing that turns with the gripper, or HELD_LEVEL_FRAME, the grasp center with
+# base_footprint's axes (z up), for something that hangs (Elaine: clothing extends down from
+# the grasp, whatever the wrist does). It's a shape of its own ("held_box", last; a copy of the
+# gripper box when nothing is held, so the shape list never changes and nothing changes), so the
+# grid treats the held thing as the robot and motion checks include it.
+HELD_TOPIC = "/held_object"
+HELD_LEVEL_FRAME = "grasp_center_level"
+GRASP_CENTER_X = 0.235  # m: grasp_center_link along quick_connect_interface_link's x (URDF, sg4 tool)
 
 # How hard each joint can brake (m/s^2 or rad/s^2), in planner joint order (base rotation, lift,
 # arm, wrist yaw, pitch, roll), measured with braking_test.py on 2026-10-20: lift 1.15-1.38 at
@@ -258,6 +270,35 @@ class RobotShapes:
             self.fingers = None
         self.finger_angles = None
         self.fingers_center = np.asarray(self.config["shapes"]["fingers"]["center"], dtype=float)
+        self.held = None  # (center, half sizes, level) of the held thing's box: grasp_center_link or level
+
+    def set_held(self, marker):
+        """Take the held thing's box from a HELD_TOPIC Marker (None or DELETE: nothing held)."""
+        if marker is None or marker.action != 0 or min(marker.scale.x, marker.scale.y, marker.scale.z) <= 0.0:
+            self.held = None
+            return
+        p, s = marker.pose.position, marker.scale
+        self.held = (np.array([p.x, p.y, p.z]), 0.5 * np.array([s.x, s.y, s.z]),
+                     marker.header.frame_id == HELD_LEVEL_FRAME)
+
+    def held_box(self, fingers_placement, base_turn=0.0):
+        """og.SelfShape of the held box (base_footprint), from the fingers shape's placement and
+        the base's turn (a level box keeps the turned base's axes). Only while something is held."""
+        center, half, level = self.held
+        quick_connect = fingers_placement.homogeneous.copy()
+        quick_connect[:3, 3] -= fingers_placement.rotation @ self.fingers_center
+        grasp = np.eye(4)
+        grasp[:3, :3] = quick_connect[:3, :3]
+        grasp[:3, 3] = quick_connect[:3, :3] @ [GRASP_CENTER_X, 0.0, 0.0] + quick_connect[:3, 3]
+        pose = np.eye(4)
+        if level:  # the (turned) base's axes at the grasp center
+            c, s = np.cos(base_turn), np.sin(base_turn)
+            pose[:3, :3] = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+            pose[:3, 3] = grasp[:3, 3] + pose[:3, :3] @ center
+        else:
+            pose[:3, :3] = grasp[:3, :3]
+            pose[:3, 3] = grasp[:3, :3] @ center + grasp[:3, 3]
+        return og.SelfShape.box(pose.astype(np.float32), np.asarray(half, dtype=np.float32))
 
     def set_fingers(self, joint_state):
         """Take the finger angles from a JointState, if it has them."""
@@ -302,7 +343,7 @@ class RobotShapes:
         for name, shape, _ in self.model.shape_poses(np.zeros(6)):
             if name != "base" and name not in CAMERA_SHAPES + GRIPPER_SHAPES and type(shape).__name__ != "Halfspace":
                 names += [name, "arm_base"] if name == "arm" else [name]
-        return names + ["camera_box", "gripper_box"]
+        return names + ["camera_box", "gripper_box", "held_box"]
 
     def _arm_base(self, arm_placement, extension):
         """og.SelfShape of the arm's first segment, raised by ARM_BASE_TOP_RAISE."""
@@ -352,7 +393,9 @@ class RobotShapes:
                 if shape is not None:
                     shapes.append(shape)
         shapes.append(fitted_box(np.concatenate(camera_corners), frames["wrist_roll"]))
-        shapes.append(fitted_box(np.concatenate(gripper_corners), frames["gripper"]))
+        gripper = fitted_box(np.concatenate(gripper_corners), frames["gripper"])
+        shapes.append(gripper)
+        shapes.append(self.held_box(frames["fingers"], float(q[0])) if self.held is not None else gripper)
         return shapes, arm_height
 
 
@@ -364,9 +407,11 @@ class FastPlanningBody:
     extension: their sizes and offsets are affine in it. So the body is posed once at two
     extensions, each box's transform from its joint and its half sizes are kept as affine in the
     extension, and a configuration then takes one forward kinematics call and a matrix product
-    per box. The gripper box fits the fingers as they were when this was made (set_fingers)."""
+    per box. The gripper box fits the fingers as they were when this was made (set_fingers), and
+    the held box is the one set then (set_held); a level (hanging) held box doesn't turn with
+    the wrist, so it's posed from the grasp center's position and the base's turn instead."""
 
-    GEOMETRY_OF = {"arm_base": "arm", "camera_box": "wrist_roll", "gripper_box": "gripper"}
+    GEOMETRY_OF = {"arm_base": "arm", "camera_box": "wrist_roll", "gripper_box": "gripper", "held_box": "gripper"}
 
     def __init__(self, robot, extensions=(0.0, 0.5)):
         import pinocchio as pin
@@ -387,6 +432,14 @@ class FastPlanningBody:
         self.rel0, self.half0 = np.array(rel0), np.array(half0)
         self.d_offset = (np.array(rel1)[:, :3, 3] - self.rel0[:, :3, 3]) / (e1 - e0)
         self.d_half = (np.array(half1) - self.half0) / (e1 - e0)
+        self.level_held = None  # (index, grasp center from the gripper joint, center offset) if hanging
+        if robot.held is not None and robot.held[2]:
+            k = names.index("held_box")
+            center = robot.held[0]
+            self._pin.forwardKinematics(self.model, self.data, q0)
+            at_q0 = np.asarray(robot.planning_body(q0).shapes()[k].pose, dtype=float)[:3, 3] - center  # no base turn
+            grasp = np.linalg.inv(self.data.oMi[self.joints[k]].homogeneous) @ np.append(at_q0, 1.0)
+            self.level_held = (k, grasp, center)  # the grasp center from the gripper joint, homogeneous
 
     def _relative(self, robot, q):
         """Each box's transform from its joint, and its half sizes, at q."""
@@ -407,6 +460,13 @@ class FastPlanningBody:
             rel = self.rel0[k].copy()
             rel[:3, 3] += self.d_offset[k] * de
             pose = self.data.oMi[joint].homogeneous @ rel
+            if self.level_held is not None and k == self.level_held[0]:
+                _, grasp, center = self.level_held
+                c, s = np.cos(q[0]), np.sin(q[0])  # the base's turn (planner order: base rotation first)
+                turn = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+                pose = np.eye(4)
+                pose[:3, :3] = turn
+                pose[:3, 3] = (self.data.oMi[joint].homogeneous @ grasp)[:3] + turn @ center
             shapes.append(og.SelfShape.box(pose.astype(np.float32), (self.half0[k] + self.d_half[k] * de).astype(np.float32)))
         return og.SelfModel(shapes)
 

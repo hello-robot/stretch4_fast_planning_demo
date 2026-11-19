@@ -40,7 +40,8 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallb
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter_client import AsyncParameterClient
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from visualization_msgs.msg import Marker
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -131,6 +132,9 @@ class TrajectoryPlannerNode(Node):
         self.grid_client = None
         self.grid_copy = None  # (grid config, og.ObstacleGrid with no LiDARs), made on first use
         self.grid_robot = None
+        self.held = None  # the latest /held_object Marker (grid_setup.HELD_TOPIC): checked as part of the gripper
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(Marker, "/held_object", self.held_callback, latched, callback_group=background)
         planning = MutuallyExclusiveCallbackGroup()  # one planning request at a time
         self.create_service(PlanJointTrajectory, "plan_joint_trajectory", self.plan_callback, callback_group=planning)
         self.create_service(ReplanAround, "replan_around", self.replan_callback, callback_group=planning)
@@ -278,6 +282,12 @@ class TrajectoryPlannerNode(Node):
                 obstacles.append(self._obstacle(primitive, object_pose * pose_to_se3(pose)))
         return obstacles
 
+    def held_callback(self, msg):
+        """Something held in the gripper (or not), from /held_object."""
+        self.held = msg
+        self.get_logger().info("held object: " + ("none" if msg.action != Marker.ADD else
+                               f"{msg.scale.x:.3f} x {msg.scale.y:.3f} x {msg.scale.z:.3f} m box"))
+
     def grid_obstacles(self):
         """The planner's obstacles hook for the obstacle monitor's grid, from a fresh snapshot."""
         if self.grid_client is None:
@@ -313,6 +323,7 @@ class TrajectoryPlannerNode(Node):
             self.grid_robot = RobotShapes()
         if self.latest_joint_state is not None:
             self.grid_robot.set_fingers(self.latest_joint_state)
+        self.grid_robot.set_held(self.held)
 
         stamp = snapshot.grid_stamp.sec + snapshot.grid_stamp.nanosec * 1e-9
         age = max(0.0, self.get_clock().now().nanoseconds * 1e-9 - stamp)
