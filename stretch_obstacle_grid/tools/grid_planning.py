@@ -33,6 +33,19 @@ import numpy as np
 import stretch_obstacle_grid as og
 from grid_setup import FastPlanningBody, step_braking
 
+# describe_blocked counts the obstacle voxels with centers this close to a blocked shape (m), to
+# tell a stray voxel from a surface.
+NEAR_VOXELS = 0.03
+LABEL_NAMES = {int(og.OCCUPIED): "occupied", int(og.STATIC): "static"}
+
+
+def box_distance(shape, points):
+    """Distance (m) from each point (n, 3; base_footprint) to a box og.SelfShape, 0 inside it.
+    (The planning body's shapes are all boxes.)"""
+    pose = np.asarray(shape.pose, dtype=float)
+    local = (np.asarray(points, dtype=float) - pose[:3, 3]) @ pose[:3, :3]
+    return np.linalg.norm(np.maximum(np.abs(local) - np.asarray(shape.dims, dtype=float), 0.0), axis=1)
+
 
 class GridObstacles:
     def __init__(self, grid, robot, resolution, max_velocity, limits=None, age=0.0, theta_slack=0.0, coarse=4.0,
@@ -56,6 +69,7 @@ class GridObstacles:
         self.coarse = coarse
         self.margin = margin
         self._bodies = {}  # posed planning bodies by configuration (RRT reuses its nodes)
+        self._centers = None  # the grid's voxel centers, for describe_blocked
         self.stats = {"edges": 0, "steps": 0, "pose_s": 0.0, "check_s": 0.0}
 
     def _body(self, q):
@@ -112,6 +126,45 @@ class GridObstacles:
         """True if configuration q is already as close to an obstacle as a step's blocked, or
         within margin."""
         return self.checker.blocked_at(self.grid, self._body(q), self.theta_slack, margin)
+
+    def describe_blocked(self, q, margin=0.0, most=3):
+        """What makes blocked_at(q, margin) true, for a planner's refusal (2026-11-19: goals
+        refused as touching, and no way to tell what touched what). Each body shape blocked on
+        its own (MotionCheck cuts every shape into pieces of its own, so these are exactly the
+        shapes behind the block), nearest first, with its nearest obstacle voxel (center in
+        base_footprint, label) and how far that center is outside the shape. The check counts
+        every voxel its padded bounds overlap, so a shape can be blocked with that center a few
+        cm out. Up to `most` shapes. Slower than blocked_at (it scans every obstacle voxel), so
+        only for a q already found blocked."""
+        if self._centers is None:
+            self._centers = self.grid.grid.centers()
+        labels = self.grid.labels()
+        voxels = np.flatnonzero(np.isin(labels, OBSTACLE_LABELS))
+        if len(voxels) == 0:
+            return "the grid has no obstacle voxels"
+        centers = self._centers[voxels]
+        found = []  # (distance, name, voxel, voxels within NEAR_VOXELS)
+        for name, shape in zip(self.robot.shape_names(), self._body(q).shapes()):
+            if name == "held_box" and self.robot.held is None:
+                continue  # a copy of the gripper box
+            if not self.checker.blocked_at(self.grid, og.SelfModel([shape]), self.theta_slack, margin):
+                continue
+            distance = box_distance(shape, centers)
+            k = int(np.argmin(distance))
+            found.append((distance[k], name, voxels[k], int(np.sum(distance <= NEAR_VOXELS))))
+        if not found:
+            return "no single shape is blocked on its own"
+        found.sort(key=lambda f: f[0])
+        parts = []
+        for distance, name, voxel, near in found[:most]:
+            x, y, z = self._centers[voxel]
+            label = LABEL_NAMES[int(labels[voxel])]
+            where = "inside it" if distance <= 0.0 else f"{100.0 * distance:.0f} cm outside it"
+            parts.append(f"{name} at a voxel ({x:.2f}, {y:+.2f}, {z:.2f}) [{label}], {where} "
+                         f"({near} obstacle voxels within {100.0 * NEAR_VOXELS:.0f} cm)")
+        if len(found) > most:
+            parts.append(f"and {', '.join(f[1] for f in found[most:])}")
+        return "; ".join(parts)
 
     def path_time(self, path):
         """Predicted execution time (s) of a path of waypoints: per step, the larger of its

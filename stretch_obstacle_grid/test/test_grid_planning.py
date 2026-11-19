@@ -81,3 +81,19 @@ def test_the_robot_can_withdraw_slowly_from_what_it_touches():
     limits.escape_speed = 0.0
     obstacles.checker = og.MotionCheck(limits)
     assert not obstacles.motion_clear(q, up)
+
+
+def test_a_refusal_says_what_touches_what():
+    from stretch_motion_planning.collision_model import StretchCollisionModel
+    from stretch_motion_planning.planner import StretchPlanner
+
+    q = np.array([0.0, 0.6, 0.3, 0.0, 0.0, 0.0])
+    obstacles = fingertips_blocked_by_static_voxels(q)
+    description = obstacles.describe_blocked(q)
+    assert description.startswith("gripper_box at a voxel (") and "[static], inside it" in description
+    assert "held_box" not in description and "lift" not in description  # nothing held; the lift's clear
+
+    planner = StretchPlanner(StretchCollisionModel(obstacles.robot.config), obstacles.robot.config, seed=0,
+                             obstacles=obstacles)
+    result = planner.plan(q + [0.0, 0.2, 0.0, 0.0, 0.0, 0.0], q)
+    assert result.message == "Goal is touching an obstacle: " + description

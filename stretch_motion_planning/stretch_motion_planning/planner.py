@@ -10,7 +10,8 @@ straight line can go around. No ROS imports.
 Obstacles beyond the robot itself come in through an optional `obstacles` hook, an object
 with motion_clear(a, b) (the straight line from a to b is clear of them; from a start already
 touching one, it may withdraw slowly), blocked_at(q) (q is already touching one) and path_time(path) (predicted execution time of a path, s; the obstacle grid's is
-stretch_obstacle_grid/tools/grid_planning.py). plan() returns the first path found;
+stretch_obstacle_grid/tools/grid_planning.py), and optionally describe_blocked(q) (what a
+blocked q touches, for refusals). plan() returns the first path found;
 plan_best() gathers several and returns the one path_time says is fastest.
 """
 
@@ -86,6 +87,12 @@ class StretchPlanner:
             return f"outside joint limits: {out_of_limits}"
         return f"in collision: {self.collision.colliding_pairs(q)}"
 
+    def _what_touches(self, q):
+        """': <which shapes touch which obstacles>' from the obstacles hook, if it can say
+        (GridObstacles.describe_blocked), for a q it found blocked; '' if it can't."""
+        describe = getattr(self.obstacles, "describe_blocked", None)
+        return f": {describe(q)}" if describe is not None else ""
+
     # --- planning ---------------------------------------------------------------------
 
     def plan(self, start, goal, active=None, timeout=None):
@@ -110,12 +117,12 @@ class StretchPlanner:
         if self.collision.in_collision(goal):
             return result(False, f"Goal is {self._describe_invalid(goal)}")
         # A start touching an obstacle is fine: motion_clear lets the robot withdraw from it.
-        touching = ""
+        touching_start = None  # the start, if it touches one (before any move out of the padding)
         if self.obstacles is not None:
             if self.obstacles.blocked_at(goal):
-                return result(False, "Goal is touching an obstacle")
+                return result(False, "Goal is touching an obstacle" + self._what_touches(goal))
             if self.obstacles.blocked_at(start):
-                touching = " (the start is touching an obstacle)"
+                touching_start = start
 
         # A start inside the padding but not touching anything gets a short move out first.
         prefix = []
@@ -140,6 +147,9 @@ class StretchPlanner:
 
         path = self._rrt_connect(start, goal, active, deadline=t0 + timeout)
         if path is None:
+            touching = ""
+            if touching_start is not None:
+                touching = f" (the start is touching an obstacle{self._what_touches(touching_start)})"
             return result(False, f"No path found within {timeout:.2f} s{touching}")
         return found("rrt", "RRT-Connect path", self.shortcut(path))
 
