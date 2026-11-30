@@ -31,7 +31,7 @@ import zlib
 import numpy as np
 
 import stretch_obstacle_grid as og
-from grid_setup import FastPlanningBody, step_braking
+from grid_setup import HELD_SHAPES, FastPlanningBody, step_braking
 
 # describe_blocked counts the obstacle voxels with centers this close to a blocked shape (m), to
 # tell a stray voxel from a surface.
@@ -145,7 +145,7 @@ class GridObstacles:
         centers = self._centers[voxels]
         found = []  # (distance, name, voxel, voxels within NEAR_VOXELS)
         for name, shape in zip(self.robot.shape_names(), self._body(q).shapes()):
-            if name == "held_box" and self.robot.held is None:
+            if name in HELD_SHAPES and (self.robot.held is None or HELD_SHAPES.index(name) >= len(self.robot.held)):
                 continue  # a copy of the gripper box
             if not self.checker.blocked_at(self.grid, og.SelfModel([shape]), self.theta_slack, margin):
                 continue

@@ -18,11 +18,12 @@
   <depend>builtin_interfaces</depend>
   <depend>tf2_ros</depend>
   <depend>visualization_msgs</depend>
+  <depend>moveit_msgs</depend>
   <depend>stretch_motion_planning_interfaces</depend>
   <!-- use_obstacle_grid also needs stretch_obstacle_grid at run time (its library and grid tools);
        not declared, since stretch_obstacle_grid depends on this package. -->
   <!-- Also requires the hello-robot-stretch4-kinematics pip package (pinocchio, coal),
-       which has no rosdep key. moveit_msgs is optional (for use_planning_scene). -->
+       which has no rosdep key. moveit_msgs: /held_object (AttachedCollisionObject) and use_planning_scene. -->
 
   <test_depend>ament_cmake_pytest</test_depend>
 

@@ -6,7 +6,7 @@ CheckMotion requests from the trajectory server.
 
 Inputs: /lidar_points_left and /lidar_points_right (Hesai PointCloud2), /joint_states,
 /wheel_odom (for telling static obstacles from moving ones while the base turns), TF for
-the LiDAR mounts, and /held_object (latched Marker: a box around what the gripper holds, part
+the LiDAR mounts, and /held_object (latched moveit_msgs/AttachedCollisionObject: boxes around what the gripper holds, part
 of the robot for the grid, get_points and check_motion; grid_setup.HELD_TOPIC).
 
 Outputs:
@@ -82,6 +82,7 @@ from rclpy.time import Time
 from sensor_msgs.msg import JointState, PointCloud2
 from std_msgs.msg import Header
 from trajectory_msgs.msg import JointTrajectory
+from moveit_msgs.msg import AttachedCollisionObject
 from visualization_msgs.msg import Marker, MarkerArray
 
 import check_viz
@@ -194,7 +195,7 @@ class ObstacleMonitor(Node):
         sensors = ReentrantCallbackGroup()
         self.create_subscription(JointState, "joint_states", self.on_joint_state, 10, callback_group=sensors)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(Marker, HELD_TOPIC, self.on_held, latched, callback_group=sensors)
+        self.create_subscription(AttachedCollisionObject, HELD_TOPIC, self.on_held, latched, callback_group=sensors)
         self.create_subscription(Odometry, "wheel_odom", self.on_odom, 10, callback_group=sensors)
         clouds = MutuallyExclusiveCallbackGroup()
         for topic in self.topics:
@@ -237,9 +238,9 @@ class ObstacleMonitor(Node):
         for robot in (self.robot, self.planned_robot, self.viz_robot, self.points_robot):
             robot.set_held(msg)
         held = self.robot.held
-        self.get_logger().info("held object: " + ("none" if held is None else
-                               f"{np.round(2 * held[1], 3).tolist()} m box at {np.round(held[0], 3).tolist()} "
-                               f"in {msg.header.frame_id}"))
+        self.get_logger().info("held object: " + ("none" if held is None else "; ".join(
+            f"{np.round(2 * half, 3).tolist()} m box at {np.round(center, 3).tolist()}" for center, half, _ in held)
+            + f" in {msg.object.header.frame_id}"))
 
     def on_odom(self, msg):
         self.world_from_base = odom_pose(msg).astype(np.float32)

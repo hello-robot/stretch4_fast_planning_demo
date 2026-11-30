@@ -41,7 +41,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter_client import AsyncParameterClient
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from visualization_msgs.msg import Marker
+from moveit_msgs.msg import AttachedCollisionObject
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -132,9 +132,10 @@ class TrajectoryPlannerNode(Node):
         self.grid_client = None
         self.grid_copy = None  # (grid config, og.ObstacleGrid with no LiDARs), made on first use
         self.grid_robot = None
-        self.held = None  # the latest /held_object Marker (grid_setup.HELD_TOPIC): checked as part of the gripper
+        self.held = None  # the latest /held_object AttachedCollisionObject (grid_setup.HELD_TOPIC): part of the gripper
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(Marker, "/held_object", self.held_callback, latched, callback_group=background)
+        self.create_subscription(AttachedCollisionObject, "/held_object", self.held_callback, latched,
+                                 callback_group=background)
         planning = MutuallyExclusiveCallbackGroup()  # one planning request at a time
         self.create_service(PlanJointTrajectory, "plan_joint_trajectory", self.plan_callback, callback_group=planning)
         self.create_service(ReplanAround, "replan_around", self.replan_callback, callback_group=planning)
@@ -285,8 +286,9 @@ class TrajectoryPlannerNode(Node):
     def held_callback(self, msg):
         """Something held in the gripper (or not), from /held_object."""
         self.held = msg
-        self.get_logger().info("held object: " + ("none" if msg.action != Marker.ADD else
-                               f"{msg.scale.x:.3f} x {msg.scale.y:.3f} x {msg.scale.z:.3f} m box"))
+        boxes = [p.dimensions for p in msg.object.primitives] if msg.object.operation == msg.object.ADD else []
+        self.get_logger().info("held object: " + ("; ".join(" x ".join(f"{d:.3f}" for d in b[:3]) + " m box"
+                                                            for b in boxes) or "none"))
 
     def grid_obstacles(self):
         """The planner's obstacles hook for the obstacle monitor's grid, from a fresh snapshot."""
